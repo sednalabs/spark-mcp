@@ -19,6 +19,18 @@ and uses a local embedding index when explicitly enabled.
 - Corpus provenance: `corpus/SOURCES.md`.
 - License: Apache-2.0.
 
+## Service access and maintenance
+
+The [HTTP entry point](src/main.rs) serves the MCP route and separate
+operational endpoints. Keep the authentication policy for tool calls
+independent of discovery and health. Treat `spark.reindex` as a maintenance
+operation when setting policy, even for callers who can search the corpus.
+
+Use a fixture corpus to check authenticated retrieval and an unauthenticated
+direct call. Verify the advertised OAuth endpoints against the intended
+issuer. Check that a rejected maintenance call leaves the index unchanged.
+Preserve the prior configuration and index for rollback.
+
 ## Tool surface
 
 Default tools:
