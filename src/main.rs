@@ -903,9 +903,7 @@ mod transport_admission_tests {
             .expect("fixture listener");
         let addr = listener.local_addr().expect("fixture address");
         let server = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .await
-                .expect("fixture server");
+            axum::serve(listener, router).await.expect("fixture server");
         });
         let received = tokio::task::spawn_blocking(move || {
             ["127.0.0.1", "outside.fixture.invalid"].map(|host| {
