@@ -70,7 +70,6 @@ use spark_mcp::server::SparkMcp;
 
 #[derive(Clone)]
 struct AppState {
-    allowed_hosts: HashSet<String>,
     session_manager: Arc<BoundedSessionManager>,
     stateful_service: StreamableHttpService<SparkMcp, RecordingSessionManager>,
     stateless_service: Option<StreamableHttpService<SparkMcp, RecordingSessionManager>>,
@@ -329,11 +328,11 @@ async fn trim_trailing_slash(req: axum::extract::Request, next: Next) -> Respons
 }
 
 async fn host_guard(
-    State(state): State<AppState>,
+    State(allowed_hosts): State<HashSet<String>>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if let Err(err) = validate_host_header(req.headers(), &state.allowed_hosts) {
+    if let Err(err) = validate_host_header(req.headers(), &allowed_hosts) {
         let status = err.status_code();
         let message = err.message();
         return Response::builder()
@@ -773,7 +772,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let allowed_hosts = config.allowed_hosts.iter().cloned().collect::<HashSet<_>>();
 
     let state = AppState {
-        allowed_hosts,
         session_manager,
         stateful_service,
         stateless_service,
@@ -801,14 +799,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
         })?;
 
-    let router = Router::new()
-        .route("/health", get(health))
-        .route("/attest", get(attest))
-        .route("/mcp", any(handle_mcp))
-        .layer(middleware::from_fn_with_state(state.clone(), host_guard))
-        .layer(middleware::from_fn(trim_trailing_slash))
-        .with_state(state)
-        .layer(auth_layer);
+    let router = with_transport_admission(
+        Router::new()
+            .route("/health", get(health))
+            .route("/attest", get(attest))
+            .route("/mcp", any(handle_mcp))
+            .layer(middleware::from_fn(trim_trailing_slash))
+            .with_state(state),
+        auth_layer,
+        allowed_hosts,
+    );
 
     tracing::info!(
         bind_addr = %sanitize_log_value(&config.bind_addr),
@@ -834,4 +834,104 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 fn wants_arg(name: &str) -> bool {
     std::env::args().any(|arg| arg == name)
+}
+
+// AuthSurface may return discovery metadata before its inner router is invoked.
+// Keep transport admission outside that layer, including on the fallback.
+fn with_transport_admission(
+    router: Router,
+    auth_layer: AuthSurfaceLayer,
+    allowed_hosts: HashSet<String>,
+) -> Router {
+    router
+        .layer(auth_layer)
+        .layer(middleware::from_fn_with_state(allowed_hosts, host_guard))
+}
+
+#[cfg(test)]
+mod transport_admission_tests {
+    use super::*;
+    use mcp_toolkit_auth::{AuthConfig, AuthMode};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn protected_resource_discovery_requires_allowed_host() {
+        // No credentials, external discovery, search index, or provider.
+        let auth = Arc::new(
+            Authenticator::new(AuthConfig {
+                mode: AuthMode::Jwks,
+                issuer: Some("https://issuer.invalid".to_string()),
+                audience: Some("https://mcp.invalid/mcp".to_string()),
+                jwks_url: Some("https://issuer.invalid/jwks".to_string()),
+                ..AuthConfig::default()
+            })
+            .expect("fixture auth configuration"),
+        );
+        let entry = IssuerEntry {
+            resource_path: "/mcp".to_string(),
+            issuer: "https://issuer.invalid".to_string(),
+            authorization_endpoint: "https://issuer.invalid/auth".to_string(),
+            token_endpoint: "https://issuer.invalid/token".to_string(),
+            registration_endpoint: None,
+            jwks_uri: Some("https://issuer.invalid/jwks".to_string()),
+            introspection_endpoint: None,
+            device_authorization_endpoint: None,
+            grant_types_supported: None,
+            client_id_metadata_document_supported: None,
+            token_endpoint_auth_methods_supported: None,
+            code_challenge_methods_supported: None,
+            realm: "fixture".to_string(),
+            scopes_supported: Vec::new(),
+            allowed_client_ids: HashSet::new(),
+            authenticator: auth,
+            resource_url_override: Some("https://mcp.invalid/mcp".to_string()),
+        };
+        let layer = AuthSurfaceLayer::from_config(AuthSurfaceConfig::single_issuer(
+            "https://mcp.invalid",
+            entry,
+        ))
+        .expect("fixture auth surface");
+        let router = with_transport_admission(
+            Router::new().route("/mcp", any(|| async { StatusCode::OK })),
+            layer,
+            HashSet::from(["127.0.0.1".to_string()]),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fixture listener");
+        let addr = listener.local_addr().expect("fixture address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("fixture server");
+        });
+        let received = tokio::task::spawn_blocking(move || {
+            ["127.0.0.1", "outside.fixture.invalid"].map(|host| {
+                let mut socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                    .expect("fixture connect");
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("fixture timeout");
+                write!(
+                    socket,
+                    "GET /.well-known/oauth-protected-resource/mcp HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+                )
+                .expect("fixture request");
+                let mut bytes = Vec::new();
+                socket
+                    .take(8192)
+                    .read_to_end(&mut bytes)
+                    .expect("fixture response");
+                String::from_utf8(bytes).expect("fixture response UTF-8")
+            })
+        })
+        .await
+        .expect("fixture client");
+        server.abort();
+        let _ = server.await;
+        assert!(received[0].starts_with("HTTP/1.1 200 "));
+        assert!(received[0].contains("https://mcp.invalid/mcp"));
+        assert!(received[1].starts_with("HTTP/1.1 403 "));
+        assert!(!received[1].contains("https://mcp.invalid/mcp"));
+    }
 }
